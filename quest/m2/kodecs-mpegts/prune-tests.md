@@ -15,18 +15,13 @@ Imported 2026-12-07 from [#220](https://github.com/moq-dev/kodecs/issues/220)
 (the pure-TS half of `moq-dev/moq`'s `quest/m4/prune-tests/moq-mux-ts.md` from
 [moq-dev/moq#11127](https://github.com/moq-dev/moq/pull/11127)).
 
-Runs after [consolidate](/quest/m2/kodecs-mpegts/consolidate.md),
-the property models in `kodecs-mpegts/tests/model`, and
+Runs after the property models in `kodecs-mpegts/tests/model` and
 fuzz (`kodecs-mpegts/fuzz/`) so redundant unit-test permutations are
 replaced against the final internal abstractions and verified property/fuzz
 coverage without rewriting tests twice. Delete narrow overlapping per-bug tests
 only where a parameterized table, property model, or fuzz regression covers the
 same invariant, and report before/after test LOC, coverage, and runtime in the
 PR.
-
-## Required
-
-- [Consolidate kodecs-mpegts](/quest/m2/kodecs-mpegts/consolidate.md) - settles internal module and test layout first
 
 ## Closes
 

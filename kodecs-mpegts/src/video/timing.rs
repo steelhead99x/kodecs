@@ -141,7 +141,7 @@ impl Clock {
 	/// Time one AVC access unit, supplying retained parameter sets when bootstrap requests them.
 	pub fn avc<'a>(&mut self, unit: &Unit, params: impl Iterator<Item = &'a Bytes>) -> Result<Timestamp> {
 		let bootstrap: Vec<_> = match self.avc_ctx {
-			None => params.cloned().collect(),
+			None => params.collect(),
 			Some(_) => Vec::new(),
 		};
 		// The assembly already bounds an access unit, so the parser needs no budget of its own.
@@ -150,7 +150,8 @@ impl Clock {
 			.take()
 			.unwrap_or_else(|| kodecs_h264::Parser::new(usize::MAX));
 		let parsed = (|| {
-			for bytes in bootstrap.into_iter().chain(nals(&unit.data).map_err(Failure::Picture)?) {
+			let units = nals(&unit.data).map_err(Failure::Picture)?;
+			for bytes in bootstrap.iter().map(|b| b.as_ref()).chain(units) {
 				// Only parameter sets and slice headers (whole slices or data partition A) bear on
 				// timing; a damaged SEI or extension unit must not cost the access unit its clock.
 				let kind = bytes.first().map(|byte| byte & 0x1f);
@@ -162,12 +163,12 @@ impl Clock {
 				} else {
 					Failure::Picture
 				};
-				let header = kodecs_h264::Nalu::new(&bytes, usize::MAX)
+				let header = kodecs_h264::Nalu::new(bytes, usize::MAX)
 					.map_err(|err| failure(err.to_string()))?
 					.header;
 				// Parameter sets are stored, and an updated SPS brings the PPSs naming it up to date.
 				let kodecs_h264::Unit::Slice { header: hdr, sps, .. } =
-					ctx.parse(&bytes).map_err(|err| failure(err.to_string()))?
+					ctx.parse(bytes).map_err(|err| failure(err.to_string()))?
 				else {
 					continue;
 				};
@@ -235,11 +236,12 @@ impl Clock {
 			.unwrap_or_else(|| Arc::new(kodecs_h265::Parser::new(usize::MAX)));
 		let parsed = (|| {
 			let bootstrap: Vec<_> = if self.hevc_ctx.is_none() {
-				params.cloned().collect()
+				params.collect()
 			} else {
 				Vec::new()
 			};
-			for bytes in bootstrap.into_iter().chain(nals(&unit.data).map_err(Failure::Picture)?) {
+			let units = nals(&unit.data).map_err(Failure::Picture)?;
+			for bytes in bootstrap.iter().map(|b| b.as_ref()).chain(units) {
 				// Only parameter sets and slices bear on timing; a damaged SEI or metadata unit must
 				// not cost the access unit its clock.
 				let kind = kodecs_h265::NaluType::new(bytes.first().map_or(0, |byte| byte >> 1 & 0x3f));
@@ -247,7 +249,7 @@ impl Clock {
 					continue;
 				}
 				let failure = if kind.is_vcl() { Failure::Picture } else { Failure::Sets };
-				let nal = kodecs_h265::Nalu::new(&bytes, usize::MAX).map_err(|err| failure(err.to_string()))?;
+				let nal = kodecs_h265::Nalu::new(bytes, usize::MAX).map_err(|err| failure(err.to_string()))?;
 				let header = nal.header;
 				match header.type_ {
 					// Pictures are timed by their base layer, whose slices only reference its own sets.
@@ -361,10 +363,10 @@ fn hevc_picture(ctx: &mut kodecs_h265::Parser, nal: kodecs_h265::Nalu) -> Result
 	Ok((i64::from(hdr.pic_order_cnt_lsb), width, rate))
 }
 
-fn nals(mut data: &[u8]) -> Result<Vec<Bytes>, String> {
+fn nals(mut data: &[u8]) -> Result<Vec<&[u8]>, String> {
 	let mut nals = Vec::new();
 	while let Some(nal) = kodecs_h264::split_annex_b(&mut data, usize::MAX).map_err(|err| err.to_string())? {
-		nals.push(Bytes::copy_from_slice(nal));
+		nals.push(nal);
 	}
 	Ok(nals)
 }

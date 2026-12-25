@@ -38,25 +38,16 @@ fn after_start_code(b: &[u8]) -> Result<Option<usize>> {
 	}
 }
 
-/// Return the byte offset and size of the first start code in the buffer.
-//
-// Both forms share the `0 0 1` suffix (3-byte is `0 0 1`, 4-byte is `0 0 0 1`), so a single
-// SIMD-accelerated substring search for `0 0 1` finds the core. We then peek one byte back to
-// decide whether a leading zero promotes it to a 4-byte code.
-#[expect(
-	clippy::arithmetic_side_effects,
-	clippy::indexing_slicing,
-	reason = "the preceding byte is read only for a positive match offset"
-)]
-fn find_start_code(b: &[u8]) -> Option<(usize, usize)> {
-	let found = memchr::memmem::find(b, &[0, 0, 1]);
-	work(found.unwrap_or(b.len()));
-	let core = found?;
-	if core > 0 && b[core - 1] == 0 {
-		Some((core - 1, 4))
-	} else {
-		Some((core, 3))
-	}
+/// Return the byte offset of the first `0 0 1` start code prefix in the buffer,
+/// delegating Annex B scanning to [`kodecs_h264::split_annex_b`].
+fn find_start_code(b: &[u8]) -> Option<usize> {
+	let mut rest = b;
+	let nal = kodecs_h264::split_annex_b(&mut rest, usize::MAX).ok()??;
+	// `split_annex_b` positions the returned slice right after the 3-byte `0 0 1` prefix.
+	let body = nal.as_ptr().addr().checked_sub(b.as_ptr().addr())?;
+	let core = body.checked_sub(3)?;
+	work(core);
+	Some(core)
 }
 
 /// A NAL unit's `nuh_layer_id`, the six bits across both header bytes; `None` when it is shorter
@@ -301,11 +292,17 @@ impl Assembly {
 			}
 			if self.acquiring {
 				match find_start_code(&self.tail) {
-					Some((at, _)) => {
+					Some(core) => {
+						let at = if core > 0 && self.tail[core - 1] == 0 {
+							core - 1
+						} else {
+							core
+						};
 						self.discard(at)?;
 						self.acquiring = false;
 					}
 					None => {
+						work(self.tail.len());
 						// Keep only what could begin a start code the next PES completes.
 						let keep = if eof { 0 } else { 3 };
 						self.discard(self.tail.len().saturating_sub(keep))?;
@@ -372,9 +369,20 @@ impl Assembly {
 			self.account()?;
 			let from = self.searched.max(start);
 			let end = match find_start_code(&self.tail[from..]) {
-				Some((offset, _)) => from + offset,
-				None if eof => self.tail.len(),
+				Some(offset) => {
+					let core = from + offset;
+					if core > start && self.tail[core - 1] == 0 {
+						core - 1
+					} else {
+						core
+					}
+				}
+				None if eof => {
+					work(self.tail.len() - from);
+					self.tail.len()
+				}
 				None => {
+					work(self.tail.len() - from);
 					// A hostile stream can split one large NAL across tiny PES.
 					// Scan each byte once, retaining just the possible split prefix.
 					self.searched = self.tail.len().saturating_sub(3).max(start);

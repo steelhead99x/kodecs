@@ -40,7 +40,7 @@ The [2026-12-20 audit](https://github.com/moq-dev/kodecs/pull/398) checked
   checks. Unpadded admission also dropped its unused packet budget.
   Recheck that each lane's weight matches its queue length and that completion indices
   still refer to the same packets after reordering as the
-  [MPEG-TS consolidation](/quest/m2/kodecs-mpegts/consolidate.md) unifies
+  MPEG-TS consolidation unifies
   padded and unpadded scheduling.
 
 Settled (2026-12-10, `/quest-plan` backlog audit):
