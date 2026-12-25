@@ -117,11 +117,10 @@ impl State {
 	/// # Safety
 	///
 	/// The context must be current, and the parser in its sequence callback.
-	unsafe fn sequence(&mut self, format: &CUVIDEOFORMAT, max: Size) -> Result<c_int, Error> {
+	unsafe fn sequence(&mut self, format: &CUVIDEOFORMAT, max: Size, crop: [c_int; 4]) -> Result<c_int, Error> {
 		caps::check_format(chroma(format.chroma_format)?, bit_depth(format))?;
 		let coded = Size::new(format.coded_width, format.coded_height);
-		let crop = format.display_area;
-		let geometry = Geometry::new(coded, [crop.left, crop.top, crop.right, crop.bottom], self.config.scale)?;
+		let geometry = Geometry::new(coded, crop, self.config.scale)?;
 		let mode = Mode {
 			codec: self.config.codec,
 			deinterlace: deinterlace_mode(self.config.deinterlace, format.progressive_sequence != 0),
@@ -341,6 +340,90 @@ unsafe fn max_size(format: *const CUVIDEOFORMAT) -> Size {
 	}
 }
 
+/// The display area for `format`, reading left/top/right/bottom cropping from the raw H.264 or
+/// H.265 SPS when present because `cuvidParseVideoData` reports `left` and `top` as 0.
+///
+/// # Safety
+///
+/// `format` must be the parser's, passed to the sequence callback.
+unsafe fn display_area(format: *const CUVIDEOFORMAT) -> [c_int; 4] {
+	// SAFETY: the parser passes a valid format, and when `seqhdr_data_length > 0` the larger
+	// `CUVIDEOFORMATEX` around it whose union holds the raw sequence header bytes.
+	unsafe {
+		let area = (*format).display_area;
+		let fallback = [area.left, area.top, area.right, area.bottom];
+		let len = usize::try_from((*format).seqhdr_data_length)
+			.unwrap_or(0)
+			.min(1024);
+		if len == 0 {
+			return fallback;
+		}
+		let ptr =
+			core::ptr::addr_of!((*format.cast::<CUVIDEOFORMATEX>()).__bindgen_anon_1.raw_seqhdr_data).cast::<u8>();
+		let raw = std::slice::from_raw_parts(ptr, len);
+		let coded = Size::new((*format).coded_width, (*format).coded_height);
+		crop_from_seqhdr((*format).codec, raw, coded).unwrap_or(fallback)
+	}
+}
+
+/// Extract `[left, top, right, bottom]` crop coordinates from an Annex-B sequence header matching
+/// `coded`, or `None` if the codec is unsupported or no matching SPS is found.
+fn crop_from_seqhdr(codec: cudaVideoCodec, raw: &[u8], coded: Size) -> Option<[c_int; 4]> {
+	let mut rest = raw;
+	while let Ok(Some(nal)) = kodecs_h264::split_annex_b(&mut rest, raw.len()) {
+		match codec {
+			cudaVideoCodec::cudaVideoCodec_H264 => {
+				let Ok(unit) = kodecs_h264::Nalu::new(nal, raw.len()) else {
+					continue;
+				};
+				if unit.header.type_ != kodecs_h264::NaluType::Sps {
+					continue;
+				}
+				let Ok(sps) = kodecs_h264::Sps::parse(nal, raw.len()) else {
+					continue;
+				};
+				let (w, h) = (sps.width_mbs.checked_mul(16)?, sps.height_mbs.checked_mul(16)?);
+				if w != coded.width || h != coded.height {
+					continue;
+				}
+				let (left, top, right, bottom) = match sps.crop {
+					Some(c) => (c.left, c.top, w.checked_sub(c.right)?, h.checked_sub(c.bottom)?),
+					None => (0, 0, w, h),
+				};
+				return Some([
+					c_int::try_from(left).ok()?,
+					c_int::try_from(top).ok()?,
+					c_int::try_from(right).ok()?,
+					c_int::try_from(bottom).ok()?,
+				]);
+			}
+			cudaVideoCodec::cudaVideoCodec_HEVC => {
+				let Ok(unit) = kodecs_h265::Nalu::new(nal, raw.len()) else {
+					continue;
+				};
+				if unit.header.type_ != kodecs_h265::NaluType::Sps {
+					continue;
+				}
+				let Ok(sps) = kodecs_h265::Sps::parse(nal, raw.len()) else {
+					continue;
+				};
+				if u32::from(sps.width()) != coded.width || u32::from(sps.height()) != coded.height {
+					continue;
+				}
+				let rect = sps.visible_rectangle();
+				return Some([
+					c_int::try_from(rect.min.x).ok()?,
+					c_int::try_from(rect.min.y).ok()?,
+					c_int::try_from(rect.max.x).ok()?,
+					c_int::try_from(rect.max.y).ok()?,
+				]);
+			}
+			_ => return None,
+		}
+	}
+	None
+}
+
 /// Run a callback body, returning what it returns or 0, which fails the parser's call, after an
 /// error or a panic, which must not unwind into the driver.
 ///
@@ -366,7 +449,7 @@ pub(super) unsafe extern "C" fn sequence_callback(user: *mut c_void, format: *mu
 	// the decoder holds no reference to the state and has made the context current.
 	unsafe {
 		guard(user, |state| {
-			let result = state.sequence(&*format, max_size(format));
+			let result = state.sequence(&*format, max_size(format), display_area(format));
 			state.refused = result.as_ref().err().cloned();
 			if result.is_err() {
 				state.release();
@@ -390,5 +473,51 @@ pub(super) unsafe extern "C" fn display_callback(user: *mut c_void, info: *mut C
 			Some(info) => state.display(info).map(|()| 1),
 			None => Ok(1),
 		})
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn crop_from_seqhdr_reads_h264_left_and_top_offsets() {
+		let mut sps = kodecs_h264::SpsBuilder::new(kodecs_h264::Profile::Main, kodecs_h264::Level::L3)
+			.resolution(64, 64)
+			.build()
+			.unwrap();
+		sps.crop = Some(kodecs_h264::Crop {
+			left: 8,
+			top: 4,
+			right: 6,
+			bottom: 2,
+		});
+		let mut raw = vec![0, 0, 0, 1];
+		sps.write(3, &mut raw).unwrap();
+
+		assert_eq!(
+			crop_from_seqhdr(cudaVideoCodec::cudaVideoCodec_H264, &raw, Size::new(64, 64)),
+			Some([8, 4, 58, 62])
+		);
+		assert_eq!(
+			crop_from_seqhdr(cudaVideoCodec::cudaVideoCodec_H264, &raw, Size::new(32, 32)),
+			None
+		);
+	}
+
+	#[test]
+	fn crop_from_seqhdr_ignores_missing_or_unsupported_headers() {
+		assert_eq!(
+			crop_from_seqhdr(cudaVideoCodec::cudaVideoCodec_H264, &[], Size::new(64, 64)),
+			None
+		);
+		assert_eq!(
+			crop_from_seqhdr(cudaVideoCodec::cudaVideoCodec_AV1, &[0, 0, 0, 1, 0x67], Size::new(64, 64)),
+			None
+		);
+		assert_eq!(
+			crop_from_seqhdr(cudaVideoCodec::cudaVideoCodec_HEVC, &[0, 0, 0, 1, 0x42, 0x01], Size::new(64, 64)),
+			None
+		);
 	}
 }

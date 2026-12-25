@@ -155,9 +155,6 @@ pub struct Picture {
 
 /// An NVDEC decoder, returning 8-bit NV12 pictures in output order.
 ///
-/// The driver's parser reports no left or top cropping, so a stream that has some comes out with those
-/// columns and rows still attached.
-///
 /// The driver's parser is not thread-safe, so a decoder cannot leave its thread. The pictures can.
 ///
 /// ```compile_fail,E0277
