@@ -74,7 +74,7 @@ impl Encoders {
 		})
 	}
 
-	fn encode(&mut self, frame: [PlaneRef<'_>; 3], key: bool, out: &mut Vec<u8>) -> Result<(), Error> {
+	fn encode(&mut self, frame: [PlaneRef<'_>; 3], key: bool, out: &mut Vec<u8>) -> Result<bool, Error> {
 		let start = out.len();
 		let result = self.one.encode(frame, key, out);
 		for encoder in &mut self.more {
@@ -143,7 +143,7 @@ fn round_trip(width: usize, height: usize, qp: u8, frames: usize) -> (Vec<u8>, f
 	let mut worst = f64::INFINITY;
 	for n in 0..frames {
 		let frame = Frame::new(width, height, n, &mut rng);
-		encoder.encode(frame.planes(), true, &mut stream).unwrap();
+		assert_eq!(encoder.encode(frame.planes(), true, &mut stream), Ok(true));
 		let recon = encoder.reconstruction();
 		assert_eq!((recon.width(), recon.height(), recon.tag()), (width, height, n as u64));
 		want.push(samples(std::array::from_fn(|i| recon.plane(i))));
@@ -229,7 +229,7 @@ fn pcm_codes_what_overflows() {
 		height: if i == 0 { 32 } else { 16 },
 	});
 	let mut out = Vec::new();
-	encoder.encode(frame, false, &mut out).unwrap();
+	assert_eq!(encoder.encode(frame, false, &mut out), Ok(true));
 	let recon = encoder.reconstruction();
 	assert_eq!(samples(std::array::from_fn(|i| recon.plane(i))), samples(frame));
 }
@@ -261,7 +261,7 @@ fn pcm_after_skips() {
 			}
 		}
 		let mut au = Vec::new();
-		encoder.encode(frame.planes(), false, &mut au).unwrap();
+		assert_eq!(encoder.encode(frame.planes(), false, &mut au), Ok(n == 0));
 		let mut rest = au.as_slice();
 		while let Some(nal) = crate::split_annex_b(&mut rest, au.len()).unwrap() {
 			decoder.unit(n).finish_with(nal).unwrap();
@@ -296,7 +296,7 @@ fn video_signal_in_each_sps() {
 		})
 		.unwrap();
 		let mut out = Vec::new();
-		encoder.encode(frame.planes(), true, &mut out).unwrap();
+		assert_eq!(encoder.encode(frame.planes(), true, &mut out), Ok(true));
 		let nal = crate::split_annex_b(&mut out.as_slice(), out.len()).unwrap().unwrap();
 		let parsed = Sps::parse(nal, out.len()).unwrap().vui.unwrap().video_signal;
 		assert_eq!(parsed, signal.map(Into::into));
@@ -459,8 +459,8 @@ fn requested_keys_and_predictions() {
 				}
 			}
 			let mut au = Vec::new();
-			encoder.encode(frame.planes(), key, &mut au).unwrap();
-			let idr = n == 0 || key;
+			let idr = encoder.encode(frame.planes(), key, &mut au).unwrap();
+			assert_eq!(idr, n == 0 || key);
 			let mut rest = au.as_slice();
 			if idr {
 				last_key = n;
@@ -515,9 +515,12 @@ fn skip_and_pan() {
 		plane.fill(128);
 	}
 	let mut parser = Parser::new(usize::MAX);
+	let mut first_frame = true;
 	let mut send = |frame: &Frame, key| {
 		let mut au = Vec::new();
-		encoder.encode(frame.planes(), key, &mut au).unwrap();
+		let idr = encoder.encode(frame.planes(), key, &mut au).unwrap();
+		assert_eq!(idr, first_frame || key);
+		first_frame = false;
 		let mut rest = au.as_slice();
 		while let Some(nal) = split_annex_b(&mut rest, au.len()).unwrap() {
 			if let Unit::Slice { header, .. } = parser.parse(nal).unwrap() {
@@ -615,7 +618,10 @@ fn rate_control(kind: &str) {
 			let mut qps = 0;
 			for (n, frame) in clip.iter().enumerate() {
 				let mut au = Vec::new();
-				encoder.encode(frame.planes(), n == frames / 2, &mut au).unwrap();
+				assert_eq!(
+					encoder.encode(frame.planes(), n == frames / 2, &mut au),
+					Ok(n == 0 || n == frames / 2)
+				);
 				let bits = 8 * au.len();
 				let mut rest = au.as_slice();
 				let mut qp = None;
@@ -714,7 +720,7 @@ fn retunes_in_place() {
 		let mut bits = 0usize;
 		for (i, frame) in frames.iter().enumerate() {
 			let mut au = Vec::new();
-			encoder.encode(frame.planes(), false, &mut au).unwrap();
+			assert_eq!(encoder.encode(frame.planes(), false, &mut au), Ok(n == 0));
 			if i >= 30 {
 				bits += 8 * au.len();
 			}

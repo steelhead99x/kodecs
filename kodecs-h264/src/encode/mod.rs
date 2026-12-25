@@ -284,8 +284,9 @@ impl Encoder {
 
 	/// Encodes `frame`'s Y, Cb, and Cr planes, appending its access unit, as Annex B NAL units,
 	/// to `out`. The first frame is always an IDR picture. Pass `key` to request another.
+	/// Returns whether the encoded picture is an IDR.
 	/// Fails with `Range` when the planes are not the configured size.
-	pub fn encode(&mut self, frame: [PlaneRef<'_>; 3], key: bool, out: &mut Vec<u8>) -> Result<(), Error> {
+	pub fn encode(&mut self, frame: [PlaneRef<'_>; 3], key: bool, out: &mut Vec<u8>) -> Result<bool, Error> {
 		let (width_mbs, height_mbs) = (self.sps.width_mbs as usize, self.sps.height_mbs as usize);
 		self.load(&frame, width_mbs, height_mbs)?;
 		let idr = self.frames == 0 || key;
@@ -341,7 +342,7 @@ impl Encoder {
 		}
 		self.frame_num = (frame_num + 1) % (1 << LOG2_MAX_FRAME_NUM);
 		self.frames += 1;
-		Ok(())
+		Ok(idr)
 	}
 
 	/// Codes the loaded frame at `qp` into the picture, appending its access unit to `out`. Stops
