@@ -1,0 +1,71 @@
+name: NVIDIA
+
+# Runs the ignored kodecs-nvenc tests on the self-hosted `public-nvidia` NixOS
+# runner against `main`. Starts manual-only (`workflow_dispatch`) so dotfiles
+# can admit this workflow to the runner group before a nightly schedule is added
+# (GitHub requires the file to exist on `main` first).
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  nvidia:
+    name: NVIDIA
+    if: >-
+      github.repository == 'moq-dev/kodecs' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, public-nvidia, nixos]
+    timeout-minutes: 30
+    steps:
+      # Actions expressions ignore case while Git ref names are case-sensitive,
+      # so check the exact event and ref before checking out code.
+      - name: Verify ref
+        run: |
+          case "$GITHUB_EVENT_NAME:$GITHUB_REF" in
+            workflow_dispatch:refs/heads/main) ;;
+            *)
+              echo "::error::nvidia.yml requires workflow_dispatch on refs/heads/main, got event='$GITHUB_EVENT_NAME' ref='$GITHUB_REF'." >&2
+              exit 1
+              ;;
+          esac
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: jdx/mr-boxington-action@b150db08a5c8bee93ac1dd6a04088a542b425718 # v1.10.1
+        id: mbx
+        with:
+          backend: remote
+
+      - name: Prepare the cache
+        env:
+          VERSION: ${{ steps.mbx.outputs.mbx-version }}
+        run: |
+          : "${VERSION:?the mbx action reported no version}"
+          stamp="$HOME/.cache/mbx-versions$RUNNER_WORKSPACE"
+          if [ "$(cat "$stamp" 2>/dev/null)" != "$VERSION" ]; then
+            mbx clean --under "$RUNNER_WORKSPACE"
+            mkdir -p "${stamp%/*}"
+            printf '%s\n' "$VERSION" > "$stamp"
+          fi
+          auto=$(env -i HOME="$HOME" PATH="$PATH" mbx settings get gc.auto)
+          if [ "$auto" != "false" ]; then
+            echo "::error::the runner's global mbx config must set gc.auto = false, but it reads '$auto'"
+            exit 1
+          fi
+
+      - name: Cargo shim
+        run: |
+          mbx setup --yes
+          shim=$(mbx setup --status 2>/dev/null | sed -n '1s/.*: //p' || true)
+          if [ ! -e "$shim" ]; then
+            echo "::error::mbx setup installed no Cargo shim: $(mbx setup --status 2>&1)"
+            exit 1
+          fi
+
+      - name: Run NVIDIA tests
+        run: exec nix develop --command just nvidia
