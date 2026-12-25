@@ -298,7 +298,7 @@ jobs:
           fetch-depth: 0
           filter: blob:none
 
-      - name: Find previous scheduled Nightly
+      - name: Find last passing scheduled Nightly
         id: baseline
         shell: bash
         env:
@@ -306,11 +306,22 @@ jobs:
         run: |
           # Use creation time so a rerun keeps its original comparison.
           started=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
-          base=$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/nightly.yml/runs" \
-            -f branch=main -f event=schedule -f created="<$started" -F per_page=1 \
-            --jq '.workflow_runs[0].head_sha // ""')
+          runs=$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/nightly.yml/runs" \
+            -f branch=main -f event=schedule -f created="<$started" -F per_page=30 \
+            --jq '.workflow_runs[] | "\(.id) \(.head_sha)"')
+          base=
+          while read -r run_id head_sha; do
+            [[ -n $run_id ]] || continue
+            passed=$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs" \
+              -F per_page=100 \
+              --jq 'any(.jobs[]; .name == "Report Rust benchmarks" and .conclusion == "success")')
+            if [[ $passed == true ]]; then
+              base=$head_sha
+              break
+            fi
+          done <<< "$runs"
           if [[ -z $base ]]; then
-            echo "No preceding scheduled Nightly. This run measures the current tree."
+            echo "No preceding scheduled Nightly with passing benchmarks. This run measures the current tree."
           elif ! git cat-file -e "$base^{commit}"; then
             # A full fetch, as a shallow one would leave a writer's checkout shallow.
             git fetch --no-tags origin "$base"
