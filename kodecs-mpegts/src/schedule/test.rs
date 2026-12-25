@@ -119,68 +119,46 @@ fn wire(schedule: &mut Schedule, clock: &[u8]) -> Vec<(f64, Vec<u8>)> {
 	out
 }
 
-/// A placed picture five slots long, decoding a second out, shares the multiplex with a
-/// unit due while it is still going out, rather than holding the rate until its last byte.
+/// A placed picture five slots long, decoding a second out, and any tables leading it,
+/// share the multiplex with a unit due while it is still going out.
 #[test]
-fn a_placed_pes_yields_to_units_due_before_it_decodes() {
-	let mut schedule = Schedule::<()>::new(Duration::from_millis(25));
-	schedule.set_rate(Some(RATE)).unwrap();
-	schedule.set_buffer(Pid(1), VIDEO).unwrap();
-	let mut picture = unit(7, 200);
-	picture[1] |= 0x40;
-	schedule
-		.push(Unit::placed(Pid(7), ms(50), ms(1_000), picture).with_keyframe(true))
-		.unwrap();
-	schedule
-		.push(Unit::new(Pid(1), timing(100), unit(1, 30)).with_keyframe(true))
-		.unwrap();
-	let slots = drain(&mut schedule);
-	let last = slots
-		.iter()
-		.filter(|(_, pids, _)| pids.contains_key(&Pid(1)))
-		.map(|&(index, ..)| index)
-		.max();
-	assert!(
-		last.is_some_and(|last| last <= slot(ms(100))),
-		"the unit due at 100 ms goes out by slot {last:?}"
-	);
-	let sent: usize = slots.iter().filter_map(|(_, pids, _)| pids.get(&Pid(7))).sum();
-	assert_eq!(sent, 200);
-}
-
-/// Tables leading a placed picture that decodes a second out go out by its placement, so
-/// the tables leading a unit due sooner, which ride the same lane after them, are not held
-/// past that unit's deadline.
-#[test]
-fn tables_leading_a_placed_pes_go_out_by_its_placement() {
-	let mut schedule = Schedule::<()>::new(Duration::from_millis(25));
-	schedule.set_rate(Some(RATE)).unwrap();
-	schedule.set_clock(Pid(1));
-	schedule.set_buffer(Pid(1), VIDEO).unwrap();
-	let mut picture = unit(7, 200);
-	picture[1] |= 0x40;
-	schedule.lead(tables(Some(RATE)));
-	schedule
-		.push(Unit::placed(Pid(7), ms(50), ms(1_000), picture).with_keyframe(true))
-		.unwrap();
-	schedule.lead(tables(Some(RATE)));
-	schedule
-		.push(Unit::new(Pid(1), timing(100), unit(1, 30)).with_keyframe(true))
-		.unwrap();
-	let slots = drain(&mut schedule);
-	let last = slots
-		.iter()
-		.filter(|(_, pids, _)| pids.contains_key(&Pid(1)))
-		.map(|&(index, ..)| index)
-		.max();
-	assert!(
-		last.is_some_and(|last| last <= slot(ms(100))),
-		"the unit due at 100 ms goes out by slot {last:?}"
-	);
-	// The copies leading the units and the grid's while the picture is queued, each period
-	// one and none while another is in Bsys.
-	let tables: usize = slots.iter().filter_map(|(_, pids, _)| pids.get(&Pid(100))).sum();
-	assert_eq!(tables, 3);
+fn placed_pes_and_leading_tables_yield_to_sooner_units() {
+	for (lead_tables, expected_tables) in [(false, 0), (true, 3)] {
+		let mut schedule = Schedule::<()>::new(Duration::from_millis(25));
+		schedule.set_rate(Some(RATE)).unwrap();
+		schedule.set_buffer(Pid(1), VIDEO).unwrap();
+		if lead_tables {
+			schedule.set_clock(Pid(1));
+			schedule.lead(tables(Some(RATE)));
+		}
+		let mut picture = unit(7, 200);
+		picture[1] |= 0x40;
+		schedule
+			.push(Unit::placed(Pid(7), ms(50), ms(1_000), picture).with_keyframe(true))
+			.unwrap();
+		if lead_tables {
+			schedule.lead(tables(Some(RATE)));
+		}
+		schedule
+			.push(Unit::new(Pid(1), timing(100), unit(1, 30)).with_keyframe(true))
+			.unwrap();
+		let slots = drain(&mut schedule);
+		let last = slots
+			.iter()
+			.filter(|(_, pids, _)| pids.contains_key(&Pid(1)))
+			.map(|&(index, ..)| index)
+			.max();
+		assert!(
+			last.is_some_and(|last| last <= slot(ms(100))),
+			"lead_tables={lead_tables}: the unit due at 100 ms goes out by slot {last:?}"
+		);
+		let sent: usize = slots.iter().filter_map(|(_, pids, _)| pids.get(&Pid(7))).sum();
+		assert_eq!(sent, 200, "lead_tables={lead_tables}");
+		// The copies leading the units and the grid's while the picture is queued, each period
+		// one and none while another is in Bsys.
+		let tables: usize = slots.iter().filter_map(|(_, pids, _)| pids.get(&Pid(100))).sum();
+		assert_eq!(tables, expected_tables, "lead_tables={lead_tables}");
+	}
 }
 
 /// After a long silence, media keeps its send-ahead instead of riding the old clock.
@@ -1967,45 +1945,32 @@ fn a_busy_transport_buffer_empties_every_second() {
 }
 
 /// A unit goes out a window ahead of its due slot, as soon as it is released.
+/// A unit goes out as soon as it is released, bounded by the lesser of the window and its
+/// decoder buffer's reach, padded to the rate, with the clock running on to its decode time.
 #[test]
-fn a_unit_goes_out_as_soon_as_it_is_released() {
-	let mut schedule = Schedule::<()>::new(Duration::from_millis(100));
-	schedule.set_rate(Some(RATE)).unwrap();
-	schedule.set_buffer(Pid(1), VIDEO).unwrap();
-	schedule
-		.push(Unit::new(Pid(1), timing(1_000), unit(1, 3)).with_keyframe(true))
-		.unwrap();
-	let slots = drain(&mut schedule);
-	assert_eq!(slots[0].0, 36, "a window ahead of its due slot");
-	assert_eq!(slots[0].1[&Pid(1)], 3);
-	assert_eq!(slots[0].2, 36, "padded to the rate");
-	let clock: Vec<u128> = slots.iter().map(|slot| slot.0).collect();
-	assert_eq!(clock, [36, 37, 38, 39, 40], "the clock runs on to its decode time");
-}
-
-/// However long the window, a unit goes out no further ahead of its due slot than its
-/// decoder buffer reaches.
-#[test]
-fn a_unit_goes_out_no_further_ahead_than_its_buffer_reaches() {
-	let mut schedule = Schedule::<()>::new(Duration::from_millis(500));
-	schedule.set_rate(Some(RATE)).unwrap();
-	schedule
-		.set_buffer(
-			Pid(1),
-			Buffer {
-				reach: Duration::from_millis(100),
-				..VIDEO
-			},
-		)
-		.unwrap();
-	schedule
-		.push(Unit::new(Pid(1), timing(1_000), unit(1, 3)).with_keyframe(true))
-		.unwrap();
-	assert_eq!(
-		drain(&mut schedule)[0].0,
-		36,
-		"the buffer's reach ahead of its due slot"
-	);
+fn unit_send_ahead_matches_window_and_buffer_reach() {
+	for (window_ms, reach_ms) in [(100, 1_000), (500, 100)] {
+		let mut schedule = Schedule::<()>::new(Duration::from_millis(window_ms));
+		schedule.set_rate(Some(RATE)).unwrap();
+		schedule
+			.set_buffer(
+				Pid(1),
+				Buffer {
+					reach: Duration::from_millis(reach_ms),
+					..VIDEO
+				},
+			)
+			.unwrap();
+		schedule
+			.push(Unit::new(Pid(1), timing(1_000), unit(1, 3)).with_keyframe(true))
+			.unwrap();
+		let slots = drain(&mut schedule);
+		assert_eq!(slots[0].0, 36, "window {window_ms} ms, reach {reach_ms} ms");
+		assert_eq!(slots[0].1[&Pid(1)], 3);
+		assert_eq!(slots[0].2, 36, "padded to the rate");
+		let clock: Vec<u128> = slots.iter().map(|slot| slot.0).collect();
+		assert_eq!(clock, [36, 37, 38, 39, 40], "the clock runs on to its decode time");
+	}
 }
 
 /// A burst bigger than a slot fills the slots from its release on.

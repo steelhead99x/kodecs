@@ -90,78 +90,69 @@ fn second(mux: &mut Mux, cc: &mut u8, start: u64, video: bool) {
 	}
 }
 
-/// A program clock stepping with no stream to step with it, such as one corrupt PCR in a
-/// program whose streams are idle, is not another source.
 #[test]
-fn a_clock_alone_does_not_restart() {
-	let (mut mux, mut cc) = (Mux::default(), 0);
-	second(&mut mux, &mut cc, PCR_HZ, false);
-	second(&mut mux, &mut cc, PCR_WRAP + 2 * PCR_HZ - SWITCH, false);
-	assert_eq!(judge(&mux.out, &[VIDEO]), None);
-}
-
-/// A retransmitted fragment of a split PES header is ignored, as the import ignores it, so
-/// it cannot read as the stream stepping with a lone PCR glitch.
-#[test]
-fn a_repeated_header_fragment_does_not_step() {
-	let (mut mux, mut cc) = (Mux::default(), 0);
-	mux.packet(CLOCK, Flags::pcr(PCR_HZ));
-	mux.out.extend(pes(&mut cc, VIDEO, 90_000, &[7], None));
-	// One corrupt PCR, then the next frame on time, its PTS 93,600 split after its first byte
-	// and the next two. Joining the repeat would read `21 00 05 00 05`, PTS 65,538: back.
-	mux.packet(CLOCK, Flags::pcr(PCR_WRAP + PCR_HZ + FRAME - SWITCH));
-	mux.out.extend(pes(&mut cc, VIDEO, 93_600, &[10, 12], Some(1)));
-	second(&mut mux, &mut cc, PCR_HZ + 2 * FRAME, true);
-	assert_eq!(judge(&mux.out, &[VIDEO]), None);
-}
-
-/// A PES start abandons the header begun before it, as the import's does, so the new PES's
-/// body cannot complete the old header and read as a stream stepping with a lone PCR glitch.
-#[test]
-fn a_pes_start_abandons_the_header_begun() {
-	let (mut mux, mut cc) = (Mux::default(), 0);
-	mux.packet(CLOCK, Flags::pcr(PCR_HZ));
-	mux.out.extend(pes(&mut cc, VIDEO, 90_000, &[7], None));
-	// A PES start cut short after nine bytes, then a whole one at PTS 93,600.
-	mux.out.extend(ts(&mut cc, VIDEO, true, &pes_bytes(90_000)[..9]));
-	mux.out.extend(ts(&mut cc, VIDEO, true, &pes_bytes(93_600)));
-	// One corrupt PCR, then a body that, joined to the cut-short header, reads PTS 65,538: back.
-	mux.packet(CLOCK, Flags::pcr(PCR_WRAP + PCR_HZ + FRAME - SWITCH));
-	mux.out
-		.extend(ts(&mut cc, VIDEO, false, &[0x21, 0x00, 0x05, 0x00, 0x05]));
-	second(&mut mux, &mut cc, PCR_HZ + 2 * FRAME, true);
-	assert_eq!(judge(&mux.out, &[VIDEO]), None);
-}
-
-/// Junk before the switch, such as a torn packet at the splice, makes the framer resync onto
-/// the packet that shows the step, past the cursor. The look-ahead reads on from that
-/// packet, not from the junk, so the switch is still judged whole.
-#[test]
-fn a_resync_before_the_step_reads_on_from_it() {
-	let (mut mux, mut cc) = (Mux::default(), 0);
-	second(&mut mux, &mut cc, PCR_HZ, true);
-	mux.out.extend_from_slice(&[0x00; 5]);
-	second(&mut mux, &mut cc, PCR_WRAP + 2 * PCR_HZ - SWITCH, true);
-	let Some(Step::Rewind { by, flagged: false }) = judge(&mux.out, &[VIDEO]) else {
-		panic!("the switch was missed");
+fn no_restart_cases() {
+	let clock_alone = || {
+		let (mut mux, mut cc) = (Mux::default(), 0);
+		second(&mut mux, &mut cc, PCR_HZ, false);
+		second(&mut mux, &mut cc, PCR_WRAP + 2 * PCR_HZ - SWITCH, false);
+		mux.out
 	};
-	assert!(
-		by.abs_diff(Duration::from_millis(16_844_460)) < Duration::from_millis(100),
-		"{by:?}"
-	);
+	let repeated_header_fragment = || {
+		let (mut mux, mut cc) = (Mux::default(), 0);
+		mux.packet(CLOCK, Flags::pcr(PCR_HZ));
+		mux.out.extend(pes(&mut cc, VIDEO, 90_000, &[7], None));
+		// One corrupt PCR, then the next frame on time, its PTS 93,600 split after its first byte
+		// and the next two. Joining the repeat would read `21 00 05 00 05`, PTS 65,538: back.
+		mux.packet(CLOCK, Flags::pcr(PCR_WRAP + PCR_HZ + FRAME - SWITCH));
+		mux.out.extend(pes(&mut cc, VIDEO, 93_600, &[10, 12], Some(1)));
+		second(&mut mux, &mut cc, PCR_HZ + 2 * FRAME, true);
+		mux.out
+	};
+	let abandoned_header = || {
+		let (mut mux, mut cc) = (Mux::default(), 0);
+		mux.packet(CLOCK, Flags::pcr(PCR_HZ));
+		mux.out.extend(pes(&mut cc, VIDEO, 90_000, &[7], None));
+		// A PES start cut short after nine bytes, then a whole one at PTS 93,600.
+		mux.out.extend(ts(&mut cc, VIDEO, true, &pes_bytes(90_000)[..9]));
+		mux.out.extend(ts(&mut cc, VIDEO, true, &pes_bytes(93_600)));
+		// One corrupt PCR, then a body that, joined to the cut-short header, reads PTS 65,538: back.
+		mux.packet(CLOCK, Flags::pcr(PCR_WRAP + PCR_HZ + FRAME - SWITCH));
+		mux.out
+			.extend(ts(&mut cc, VIDEO, false, &[0x21, 0x00, 0x05, 0x00, 0x05]));
+		second(&mut mux, &mut cc, PCR_HZ + 2 * FRAME, true);
+		mux.out
+	};
+	for (name, build) in [
+		// A program clock stepping with no stream to step with it is not another source.
+		("clock_alone", clock_alone as fn() -> Vec<u8>),
+		// A retransmitted fragment of a split PES header is ignored.
+		("repeated_header_fragment", repeated_header_fragment),
+		// A PES start abandons the header begun before it.
+		("abandoned_header", abandoned_header),
+	] {
+		assert_eq!(judge(&build(), &[VIDEO]), None, "{name}");
+	}
 }
 
-/// A PES header split across packets still times its stream, so the switch is seen.
 #[test]
-fn a_split_pes_header_steps_with_the_clock() {
-	let (mut mux, mut cc) = (Mux::default(), 0);
-	second(&mut mux, &mut cc, PCR_HZ, true);
-	second(&mut mux, &mut cc, PCR_WRAP + 2 * PCR_HZ - SWITCH, true);
-	let Some(Step::Rewind { by, flagged: false }) = judge(&mux.out, &[VIDEO]) else {
-		panic!("the switch was missed");
-	};
-	assert!(
-		by.abs_diff(Duration::from_millis(16_844_460)) < Duration::from_millis(100),
-		"{by:?}"
-	);
+fn rewind_switch_cases() {
+	for (name, junk) in [
+		// Junk before the switch makes the framer resync onto the step packet.
+		("resync_before_step", &b"\x00\x00\x00\x00\x00"[..]),
+		// A PES header split across packets still times its stream.
+		("split_pes_header", &[][..]),
+	] {
+		let (mut mux, mut cc) = (Mux::default(), 0);
+		second(&mut mux, &mut cc, PCR_HZ, true);
+		mux.out.extend_from_slice(junk);
+		second(&mut mux, &mut cc, PCR_WRAP + 2 * PCR_HZ - SWITCH, true);
+		let Some(Step::Rewind { by, flagged: false }) = judge(&mux.out, &[VIDEO]) else {
+			panic!("{name}: the switch was missed");
+		};
+		assert!(
+			by.abs_diff(Duration::from_millis(16_844_460)) < Duration::from_millis(100),
+			"{name}: {by:?}"
+		);
+	}
 }

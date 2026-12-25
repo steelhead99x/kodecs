@@ -58,8 +58,7 @@ of [main](https://github.com/moq-dev/kodecs/commit/174b45eeee24f6e74310c3de8fafa
 - Check `just miri` for offline ALSA, PipeWire, VA-API and NVENC coverage (plus
   the seven intentional retention leaks run separately with `-Zmiri-ignore-leaks`).
   Compare all 19 targets in `.github/workflows/fuzz.yml` with their
-  regression replay tests (`kodecs-mpegts` proptest and fuzz targets are tracked
-  under `/quest/m2/kodecs-mpegts/`).
+  regression replay tests.
 - These libraries keep stream state in memory. Recheck if a crate gains a
   persistent store. Use the 2026-12-20 [code audit](/quest/m2/audit-code.md#test-coverage)
   (78.8% workspace line coverage across all 14 crates, 1,037 passed / 63 ignored)

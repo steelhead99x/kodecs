@@ -27,10 +27,37 @@ const CBR: (u64, u64) = (44, 714_701);
 const PER_WINDOW: usize = 4 * SAMPLE.div_ceil(CBR.1) as usize;
 
 #[test]
-fn cbr_publishes_once_per_window() {
-	let mut meter = Meter::default();
-	let changes = feed(&mut meter, std::iter::repeat_n(CBR, PER_WINDOW * 3));
-	assert_eq!(changes, vec![Some(2_499_999)], "published once, then held");
+fn initial_window_cases() {
+	let cbr: Vec<_> = std::iter::repeat_n(CBR, PER_WINDOW * 3).collect();
+	// A file-paced source: the clock is a grid but the packets come in bursts.
+	let vbr: Vec<_> = (0..PER_WINDOW as u64 * 3)
+		.map(|i| (if (i / 7) % 2 == 0 { 10 } else { 60 }, 714_701))
+		.collect();
+	let wrap: Vec<_> = std::iter::repeat_n(CBR, PER_WINDOW).collect();
+	for (name, start, intervals, expected, published) in [
+		(
+			"cbr_publishes_once",
+			None,
+			&cbr[..],
+			vec![Some(2_499_999)],
+			Some(2_499_999),
+		),
+		("vbr_never_publishes", None, &vbr[..], vec![], None),
+		(
+			"survives_pcr_wrap",
+			Some(PCR_WRAP - CBR.1 * 3),
+			&wrap[..],
+			vec![Some(2_499_999)],
+			Some(2_499_999),
+		),
+	] {
+		let mut meter = Meter {
+			last: start,
+			..Default::default()
+		};
+		assert_eq!(feed(&mut meter, intervals.iter().copied()), expected, "{name}");
+		assert_eq!(meter.published(), published, "{name}");
+	}
 }
 
 #[test]
@@ -75,15 +102,6 @@ fn upward_noise_republishes_only_at_a_new_high() {
 	// Each upward step raises the bar, so jitter below the high mark never republishes.
 	let jitter = [[low; 4], [high; 4], [low, high, low, high]].concat().repeat(4);
 	assert!(feed(&mut meter, jitter).is_empty());
-}
-
-#[test]
-fn vbr_never_publishes() {
-	let mut meter = Meter::default();
-	// A file-paced source: the clock is a grid but the packets come in bursts.
-	let intervals = (0..PER_WINDOW as u64 * 3).map(|i| (if (i / 7) % 2 == 0 { 10 } else { 60 }, 714_701));
-	assert!(feed(&mut meter, intervals).is_empty());
-	assert_eq!(meter.published(), None);
 }
 
 #[test]
@@ -148,16 +166,6 @@ fn a_clock_break_keeps_the_rate_until_a_window_judges_it() {
 	meter.discontinuity();
 	let vbr = (0..PER_WINDOW as u64).map(|i| (if (i / 7) % 2 == 0 { 10 } else { 30 }, 714_701));
 	assert_eq!(feed(&mut meter, vbr), vec![None]);
-}
-
-#[test]
-fn survives_the_pcr_wrap() {
-	let mut meter = Meter {
-		last: Some(PCR_WRAP - CBR.1 * 3),
-		..Default::default()
-	};
-	let changes = feed(&mut meter, std::iter::repeat_n(CBR, PER_WINDOW));
-	assert_eq!(changes, vec![Some(2_499_999)]);
 }
 
 /// One PCR per IDR at 60 fps. All four half-second samples agree exactly,

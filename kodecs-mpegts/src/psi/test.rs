@@ -282,61 +282,78 @@ fn pmt_refuses_an_overrun() {
 }
 
 #[test]
-fn pes_header_reads_timestamps_and_skips_optional_fields() {
-	// PTS 0x1_2345_6789 and DTS 90000, then an ES rate field and three stuffing bytes.
-	let mut payload = vec![0, 0, 1, 0xe0, 0x00, 0x00, 0x80, 0xd0, 16];
-	payload.extend_from_slice(&[0x39, 0x8d, 0x15, 0xcf, 0x13]);
-	payload.extend_from_slice(&[0x11, 0x00, 0x05, 0xbf, 0x21]);
-	payload.extend_from_slice(&[0x80, 0x00, 0x01, 0xff, 0xff, 0xff]);
-	payload.extend_from_slice(b"data");
-	let pes = PesStart::parse(&payload).unwrap();
-	assert_eq!(pes.stream_id, 0xe0);
-	assert_eq!(pes.pts, Some(0x1_2345_6789));
-	assert_eq!(pes.dts, Some(90_000));
-	assert_eq!(pes.data_len, None);
-	assert_eq!(pes.data, b"data");
-}
-
-#[test]
-fn bounded_pes_length_counts_header_stuffing() {
+fn pes_start_parsing_cases() {
+	// PTS 0x1_2345_6789 and DTS 90000, ES rate field, three stuffing bytes.
+	let with_optional = [
+		0, 0, 1, 0xe0, 0x00, 0x00, 0x80, 0xd0, 16, 0x39, 0x8d, 0x15, 0xcf, 0x13, 0x11, 0x00, 0x05, 0xbf, 0x21, 0x80,
+		0x00, 0x01, 0xff, 0xff, 0xff, b'd', b'a', b't', b'a',
+	];
 	// PTS only, one stuffing byte, four payload bytes: 3 + 6 + 4 = 13.
-	let mut payload = vec![0, 0, 1, 0xc0, 0x00, 13, 0x80, 0x80, 6];
-	payload.extend_from_slice(&[0x21, 0x00, 0x01, 0x00, 0x01, 0xff]);
-	payload.extend_from_slice(b"mp2!");
-	let pes = PesStart::parse(&payload).unwrap();
-	assert_eq!(pes.pts, Some(0));
-	assert_eq!(pes.data_len, Some(4));
-	assert_eq!(pes.data, b"mp2!");
-}
-
-#[test]
-fn bounded_pes_length_refuses_a_header_overrun() {
-	// The length includes the three fixed bytes and all optional header bytes.
-	for packet_len in 1..8 {
-		let payload = [0, 0, 1, 0xc0, 0, packet_len, 0x80, 0x80, 5, 0x21, 0, 1, 0, 1];
-		assert!(PesStart::parse(&payload).is_err(), "accepted PES length {packet_len}");
+	let bounded_stuffing = [
+		0, 0, 1, 0xc0, 0x00, 13, 0x80, 0x80, 6, 0x21, 0x00, 0x01, 0x00, 0x01, 0xff, b'm', b'p', b'2', b'!',
+	];
+	let bounded_empty = [0, 0, 1, 0xc0, 0, 8, 0x80, 0x80, 5, 0x21, 0, 1, 0, 1];
+	let no_optional = [0, 0, 1, 0xbf, 0x00, 0x02, 0xaa, 0xbb];
+	for (name, payload, stream_id, pts, dts, data_len, data) in [
+		(
+			"timestamps_and_optional_fields",
+			&with_optional[..],
+			0xe0,
+			Some(0x1_2345_6789),
+			Some(90_000),
+			None,
+			&b"data"[..],
+		),
+		(
+			"bounded_with_header_stuffing",
+			&bounded_stuffing[..],
+			0xc0,
+			Some(0),
+			None,
+			Some(4),
+			&b"mp2!"[..],
+		),
+		(
+			"bounded_empty_payload",
+			&bounded_empty[..],
+			0xc0,
+			Some(0),
+			None,
+			Some(0),
+			&[][..],
+		),
+		(
+			"without_optional_header",
+			&no_optional[..],
+			0xbf,
+			None,
+			None,
+			Some(2),
+			&[0xaa, 0xbb][..],
+		),
+	] {
+		let pes = PesStart::parse(payload).unwrap();
+		assert_eq!(
+			(pes.stream_id, pes.pts, pes.dts, pes.data_len, pes.data),
+			(stream_id, pts, dts, data_len, data),
+			"{name}"
+		);
 	}
 }
 
 #[test]
-fn bounded_pes_can_have_an_empty_payload() {
-	let payload = [0, 0, 1, 0xc0, 0, 8, 0x80, 0x80, 5, 0x21, 0, 1, 0, 1];
-	let pes = PesStart::parse(&payload).unwrap();
-	assert_eq!(pes.data_len, Some(0));
-	assert!(pes.data.is_empty());
-}
-
-#[test]
-fn pes_without_optional_header() {
-	let payload = [0, 0, 1, 0xbf, 0x00, 0x02, 0xaa, 0xbb];
-	let pes = PesStart::parse(&payload).unwrap();
-	assert_eq!((pes.pts, pes.data_len, pes.data), (None, Some(2), &[0xaa, 0xbb][..]));
-}
-
-#[test]
-fn not_a_pes_header() {
-	assert!(PesStart::parse(&[0xfc, 0x30, 0x11, 0x00, 0x00, 0x00, 0x00]).is_err());
-	assert!(PesStart::parse(&[0, 0, 1, 0xe0, 0, 0, 0x80, 0x40, 0]).is_err());
+fn pes_start_rejection_cases() {
+	// The bounded length includes the three fixed bytes and all optional header bytes.
+	for packet_len in 1..8 {
+		let payload = [0, 0, 1, 0xc0, 0, packet_len, 0x80, 0x80, 5, 0x21, 0, 1, 0, 1];
+		assert!(PesStart::parse(&payload).is_err(), "accepted PES length {packet_len}");
+	}
+	for payload in [
+		&[0xfc, 0x30, 0x11, 0x00, 0x00, 0x00, 0x00][..],
+		&[0, 0, 1, 0xe0, 0, 0, 0x80, 0x40, 0][..],
+	] {
+		assert!(PesStart::parse(payload).is_err(), "accepted {payload:02x?}");
+	}
 }
 
 /// How long H.222.0 (08/2023) 2.4.2.7 lets a receiver hold a stream, by its Table 2-34 type and the
