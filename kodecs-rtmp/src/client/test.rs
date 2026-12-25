@@ -581,8 +581,13 @@ fn early_media_starts_the_playback() {
 		"{seen:?}"
 	);
 
+	let video = Op::Media {
+		type_id: 9,
+		stream: 1,
+		length: 9,
+	};
 	let error = Op::Error { id: 0.0, code: "gone" };
-	let seen = see(Command::Play, &[&RESULTS[..], &[early.clone(), error]].concat()).seen;
+	let seen = see(Command::Play, &[&RESULTS[..], &[video, error]].concat()).seen;
 	assert!(
 		matches!(&seen[..], [_, _, Seen::Error(error)] if error == "the server ended the stream: gone: why"),
 		"{seen:?}"
@@ -593,6 +598,72 @@ fn early_media_starts_the_playback() {
 	assert_eq!(seen, []);
 	let seen = see(Command::Play, &[&RESULTS[..1], &[early]].concat()).seen;
 	assert_eq!(seen, []);
+}
+
+/// Script data sent before `NetStream.Play.Start` does not count as acceptance: a refusal still
+/// yields `Refused`, acceptance still delivers buffered script data, and repeated script data
+/// before acceptance stays bounded.
+#[test]
+fn script_data_before_play_start() {
+	let data = |byte: u8| Op::Raw {
+		type_id: 18,
+		data: vec![byte],
+	};
+	let refusal_expected = Refusal {
+		command: Command::Play,
+		code: "NetStream.Play.StreamNotFound".to_owned(),
+		description: DESCRIPTION.to_owned(),
+	};
+
+	// (a) Script data before refusal yields Refused without ever yielding Ready.
+	for refusal in [
+		Op::Error {
+			id: 0.0,
+			code: "NetStream.Play.StreamNotFound",
+		},
+		Op::Status {
+			stream: 1,
+			level: "error",
+			code: "NetStream.Play.StreamNotFound",
+		},
+	] {
+		let ops = [&RESULTS[..], &[data(1), refusal]].concat();
+		let seen = see(Command::Play, &ops).seen;
+		assert_eq!(seen, [Seen::Refused(refusal_expected.clone())]);
+	}
+
+	// (b) Script data before NetStream.Play.Start yields Ready and is still delivered in order.
+	let ops = [&RESULTS[..], &[data(1), data(2), Op::Start]].concat();
+	let seen = see(Command::Play, &ops).seen;
+	let delivered: Vec<u8> = seen
+		.iter()
+		.skip(1)
+		.map(|item| match item {
+			Seen::Message(Message::Data { data, .. }) => data[0],
+			other => panic!("unexpected item: {other:?}"),
+		})
+		.collect();
+	assert!(matches!(seen.first(), Some(Seen::Ready(_))), "{seen:?}");
+	assert_eq!(delivered, [1, 2]);
+
+	// (c) Repeated script data before acceptance stays bounded, keeping the latest messages.
+	let total = session::MAX_EARLY_DATA + 5;
+	let mut ops = RESULTS.to_vec();
+	ops.extend((0..total).map(|i| data(i as u8)));
+	ops.push(Op::Start);
+	let seen = see(Command::Play, &ops).seen;
+	let delivered: Vec<u8> = seen
+		.iter()
+		.skip(1)
+		.map(|item| match item {
+			Seen::Message(Message::Data { data, .. }) => data[0],
+			other => panic!("unexpected item: {other:?}"),
+		})
+		.collect();
+	let expected: Vec<u8> = ((total - session::MAX_EARLY_DATA)..total).map(|i| i as u8).collect();
+	assert!(matches!(seen.first(), Some(Seen::Ready(_))), "{seen:?}");
+	assert_eq!(delivered.len(), session::MAX_EARLY_DATA);
+	assert_eq!(delivered, expected);
 }
 
 /// The end is final: nothing after it is read or returned.

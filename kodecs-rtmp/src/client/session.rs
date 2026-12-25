@@ -5,7 +5,7 @@ use crate::io::Media;
 use crate::messages::{self, MessagePayload, RtmpMessage, UserControlEvent};
 use crate::time::RtmpTimestamp;
 use crate::{Error, Io};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::mem;
 use std::time::Duration;
 
@@ -14,6 +14,8 @@ const CHUNK_SIZE: u32 = 4096;
 const WINDOW_ACK_SIZE: u32 = 2_500_000;
 /// How much media a server may send ahead of a player, in milliseconds.
 const BUFFER_LENGTH: u32 = 2000;
+/// Maximum number of script data messages buffered before play acceptance.
+pub(super) const MAX_EARLY_DATA: usize = 8;
 const FLASH_VERSION: &str = "WIN 23,0,0,207";
 
 /// The client's side of the protocol until the server answers its request.
@@ -23,6 +25,8 @@ pub(super) struct Opening {
 	request: Command,
 	stream_key: String,
 	state: State,
+	/// Script data sent on the played stream before acceptance, bounded to [`MAX_EARLY_DATA`].
+	early_data: VecDeque<Message>,
 }
 
 enum State {
@@ -46,8 +50,8 @@ pub(super) enum Outcome {
 pub struct Accepted {
 	pub(super) connected: Connected,
 	pub(super) stream_id: u32,
-	/// The stream's first message, when it came before the answer.
-	pub(super) early: Option<Message>,
+	/// Early messages that arrived on the played stream before the answer.
+	pub(super) early: VecDeque<Message>,
 }
 
 impl Opening {
@@ -66,6 +70,7 @@ impl Opening {
 			request,
 			stream_key: stream_key.to_owned(),
 			state: State::Handshake(properties),
+			early_data: VecDeque::new(),
 		}
 	}
 
@@ -137,19 +142,31 @@ impl Opening {
 			Some(Input::Failure(status)) => refused(status),
 			Some(Input::Status(status)) if Some(&status.code[..]) == start_code(awaiting) => Ok(self.accept(None)),
 			Some(Input::Message(message)) if awaiting == Command::Play => match self.state {
-				State::Requesting(_, stream_id) if stream_id == payload.message_stream_id => {
-					Ok(self.accept(Some(message)))
-				}
+				State::Requesting(_, stream_id) if stream_id == payload.message_stream_id => match message {
+					Message::Data { .. } => {
+						if self.early_data.len() == MAX_EARLY_DATA {
+							self.early_data.pop_front();
+						}
+						self.early_data.push_back(message);
+						Ok(None)
+					}
+					Message::Audio { .. } | Message::Video { .. } | Message::End => Ok(self.accept(Some(message))),
+					Message::Status(_) => Ok(None),
+				},
 				_ => Ok(None),
 			},
 			_ => Ok(None),
 		}
 	}
 
-	fn accept(&mut self, early: Option<Message>) -> Option<Outcome> {
+	fn accept(&mut self, media: Option<Message>) -> Option<Outcome> {
 		let State::Requesting(connected, stream_id) = &mut self.state else {
 			return None;
 		};
+		let mut early = mem::take(&mut self.early_data);
+		if let Some(message) = media {
+			early.push_back(message);
+		}
 		Some(Outcome::Accepted(Accepted {
 			connected: mem::take(connected),
 			stream_id: *stream_id,
@@ -222,14 +239,14 @@ pub(super) struct Stream {
 	pub(super) io: Io,
 	pub(super) id: u32,
 	request: Command,
-	/// The message that showed the server accepted the request, before any it still has to read.
-	early: Option<Message>,
+	/// Messages buffered before the answer, to be delivered before reading further.
+	early: VecDeque<Message>,
 	/// The server completed the playback, which ends the connection.
 	completed: bool,
 }
 
 impl Stream {
-	pub(super) fn new(io: Io, request: Command, id: u32, early: Option<Message>) -> Self {
+	pub(super) fn new(io: Io, request: Command, id: u32, early: VecDeque<Message>) -> Self {
 		Self {
 			io,
 			id,
@@ -245,7 +262,7 @@ impl Stream {
 		if self.completed {
 			return Ok(None);
 		}
-		let result = match self.early.take() {
+		let result = match self.early.pop_front() {
 			Some(message) => Ok(Some(message)),
 			None => self.advance(now),
 		};

@@ -267,7 +267,7 @@ impl Role for Publisher {}
 impl sealed::Sealed for Publisher {
 	fn start(io: Io, accepted: Accepted) -> Self {
 		Self {
-			stream: Stream::new(io, Command::Publish, accepted.stream_id, None),
+			stream: Stream::new(io, Command::Publish, accepted.stream_id, Default::default()),
 			connected: accepted.connected,
 		}
 	}
