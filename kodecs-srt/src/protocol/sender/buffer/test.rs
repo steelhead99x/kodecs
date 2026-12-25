@@ -930,3 +930,84 @@ fn non_nak_and_later_repairs_keep_normal_backoff() {
 	buffer.send_next_lost_packet(at(340 * MILLIS)).unwrap();
 	assert_eq!(buffer.next_rto().unwrap().0, at(990 * MILLIS));
 }
+
+#[test]
+fn silent_peer_throttles_rto_probing_and_resumes_on_feedback() {
+	use SenderAction::*;
+	let settings = ConnectionSettings {
+		rtt: 20 * MILLIS,
+		send_tsbpd_latency: 200 * MILLIS,
+		recv_tsbpd_latency: 200 * MILLIS,
+		peer_idle_timeout: Duration::from_secs(5),
+		..new_settings()
+	};
+	let mut buffer = SendBuffer::new(&settings, None);
+	let payload = Bytes::from(vec![0xAB; 1000]);
+	let interval = 10 * MILLIS;
+	let packet_wire_bytes = DataPacket {
+		payload: payload.clone(),
+		..test_data_packet(0, false)
+	}
+	.wire_size() as u64;
+
+	// Run a 100 pkt/s live stream for 2.5 seconds with no ACKs or NAKs.
+	// The latency window is 1s, so from t=1s..2s every dropped packet promotes an overdue
+	// packet to the front of the buffer.
+	let mut sent_in_second_after_drops = 0u64;
+	let mut retransmits_in_second_after_drops = 0u64;
+	let mut last_dropped = None;
+	for n in 0..250u32 {
+		let now = at(n * interval);
+		buffer
+			.push_data(DataPacket {
+				seq_number: SeqNumber(n),
+				message_number: MsgNumber(n),
+				timestamp: TimeStamp::MIN + n * interval,
+				payload: payload.clone(),
+				..test_data_packet(n, false)
+			})
+			.unwrap();
+		for action in buffer.next_snd_actions(now, 10, None) {
+			let in_window = (1000..2000).contains(&(n * 10));
+			match action {
+				Send(p, _) if in_window => sent_in_second_after_drops += p.wire_size() as u64,
+				RetransmitRto(p) | RetransmitNak(p) if in_window => {
+					sent_in_second_after_drops += p.wire_size() as u64;
+					retransmits_in_second_after_drops += 1;
+				}
+				Drop(range, _) => last_dropped = Some(range.end),
+				_ => {}
+			}
+		}
+	}
+
+	assert!(last_dropped.is_some(), "expected late packets to drop during silence");
+	let stream_bytes_per_sec = 100 * packet_wire_bytes;
+	assert!(
+		sent_in_second_after_drops < stream_bytes_per_sec + stream_bytes_per_sec / 5,
+		"sent {sent_in_second_after_drops} bytes vs {stream_bytes_per_sec} stream rate ({retransmits_in_second_after_drops} retransmits)"
+	);
+	assert!(
+		retransmits_in_second_after_drops > 0 && retransmits_in_second_after_drops <= 10,
+		"expected bounded probing, got {retransmits_in_second_after_drops} retransmits"
+	);
+	assert!(
+		buffer.next_probe.is_some_and(|gate| gate > at(2500 * MILLIS)),
+		"expected probe gate to be armed in the future"
+	);
+
+	// When the peer resumes answering with an ACK, throttling clears and the newly-front
+	// overdue packet is immediately eligible for RTO repair again.
+	let front = buffer.front_packet().unwrap();
+	let next_ack = front + 1;
+	buffer
+		.update_largest_acked_seq_number(next_ack, None, None)
+		.unwrap();
+	assert_eq!(buffer.silent_probes, 0);
+	assert_eq!(buffer.next_probe, None);
+	let actions = buffer.next_snd_actions(at(2500 * MILLIS), 1, None).collect::<Vec<_>>();
+	assert_matches!(
+		actions.first(),
+		Some(RetransmitRto(p)) if p.seq_number == next_ack
+	);
+}

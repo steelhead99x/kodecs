@@ -50,6 +50,10 @@ pub(super) struct SendBuffer {
 	rtt: Rtt,
 	/// The longest retransmission timeout, whatever RTT the peer reports.
 	max_rto: Duration,
+	/// Consecutive timeout retransmissions sent since the last accepted ACK or NAK.
+	silent_probes: u32,
+	/// Earliest time the next timeout retransmission may fire while the peer stays silent.
+	next_probe: Option<Instant>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
@@ -98,6 +102,8 @@ impl SendBuffer {
 			}),
 			rtt: Rtt::initial(settings.rtt),
 			max_rto: settings.peer_idle_timeout,
+			silent_probes: 0,
+			next_probe: None,
 		}
 	}
 
@@ -182,10 +188,12 @@ impl SendBuffer {
 	/// one reveals them to the peer, whose NAKs name those that didn't.
 	fn next_rto(&self) -> Option<(Instant, usize)> {
 		let last = self.number_of_unacked_packets().checked_sub(1)?;
-		[0, last]
+		let (due, index) = [0, last]
 			.into_iter()
 			.filter_map(|index| Some((self.rto_deadline(self.buffer.get(index)?)?, index)))
-			.min()
+			.min()?;
+		let due = self.next_probe.map_or(due, |gate| due.max(gate));
+		Some((due, index))
 	}
 
 	/// When the oldest packet becomes too late to deliver: a microsecond past its latency
@@ -276,6 +284,7 @@ impl SendBuffer {
 			self.pop_front();
 		}
 		self.acked = ack_number;
+		self.on_peer_feedback();
 
 		Ok(())
 	}
@@ -320,6 +329,7 @@ impl SendBuffer {
 		pieces.sort_unstable();
 		let mut losses: Vec<(Loss, Range<SeqNumber>)> = Vec::new();
 		let mut covered = 0;
+		let mut heard = false;
 		for (lo, hi) in pieces {
 			let lo = lo.max(covered);
 			if lo >= hi {
@@ -332,6 +342,9 @@ impl SendBuffer {
 					continue;
 				}
 				let range = base + lo as u32..base + hi as u32;
+				if loss != Ignored {
+					heard = true;
+				}
 				if loss == Added {
 					// Offsets in the buffered segment index the buffer from its front.
 					let front = self.buffer.front().map_or(0, |entry| entry.ordinal);
@@ -345,6 +358,9 @@ impl SendBuffer {
 					_ => losses.push((loss, range)),
 				}
 			}
+		}
+		if heard {
+			self.on_peer_feedback();
 		}
 		losses.into_iter()
 	}
@@ -398,9 +414,19 @@ impl SendBuffer {
 				.is_some_and(|sent| now.saturating_duration_since(sent.at) < round_trip)
 	}
 
+	fn on_peer_feedback(&mut self) {
+		self.silent_probes = 0;
+		self.next_probe = None;
+	}
+
 	fn send_next_rto_packet(&mut self, now: Instant) -> Option<DataPacket> {
 		let (_, index) = self.next_rto().filter(|(rto, _)| *rto <= now)?;
-		self.send_packet(now, index, false)
+		let packet = self.send_packet(now, index, false)?;
+		self.silent_probes = self.silent_probes.saturating_add(1);
+		if self.silent_probes >= 2 {
+			self.next_probe = Some(now.saturating_add(self.retransmission_timeout(self.silent_probes)));
+		}
+		Some(packet)
 	}
 
 	/// The buffer index of the packet at `ordinal`, if it is buffered.
