@@ -27,6 +27,15 @@ fn rate_plugin() {
 	}
 }
 
+/// alsa-lib aborts in `snd_mask_leave` when given `SND_PCM_FORMAT_UNKNOWN` (-1).
+#[test]
+#[cfg_attr(miri, ignore = "loads libasound, which Miri cannot run")]
+fn unknown_format() {
+	if !child() {
+		spawn("unknown_format", "pcm.test { type null }");
+	}
+}
+
 /// PipeWire's plugin asserts that `revents` gets one descriptor. It opens once its socket connects,
 /// without waiting for a reply, so a listener stands in for the daemon.
 #[test]
@@ -142,6 +151,9 @@ fn misuse(pcm: &mut PCM) {
 		}
 		println!("unset hardware parameters");
 		let hw = HwParams::any(pcm).unwrap();
+		println!("unknown format");
+		assert_eq!(errno("test_format(Unknown)", hw.test_format(Format::Unknown)), libc::EINVAL);
+		assert_eq!(errno("set_format(Unknown)", hw.set_format(Format::Unknown)), libc::EINVAL);
 		let _ = (hw.can_pause(), hw.can_resume());
 		let _ = hw.supports_audio_ts_type(AudioTstampType::Link);
 		let _ = (hw.get_rate(), hw.get_buffer_size(), hw.get_period_time());
